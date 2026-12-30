@@ -1,6 +1,6 @@
 import unittest
 from strategy import (signal, exit_reason, qty_for, rsi, notional_for,
-                      move_pct)
+                      move_pct, chunk_qtys)
 
 class TestStrategy(unittest.TestCase):
     def test_uptrend_long(self):
@@ -51,6 +51,19 @@ class TestStrategy(unittest.TestCase):
     def test_qty_increment(self):
         self.assertEqual(qty_for(0.5, 100000, 1.0), "200000")
         self.assertAlmostEqual(float(qty_for(80000, 100000, 0.00001)), 1.25)
+
+    def test_chunk_under_size_cap(self):
+        # $100k notional ETH @1578.57, equity 100k: chunks <=24% each
+        chunks = chunk_qtys(1578.57, "63.3484", 100000, 0.0001)
+        self.assertGreater(len(chunks), 1)
+        for q in chunks:
+            self.assertLessEqual(float(q) * 1578.57, 24000 + 1)
+        self.assertAlmostEqual(sum(float(q) for q in chunks), 63.3484,
+                               places=4)
+
+    def test_chunk_small_single(self):
+        self.assertEqual(chunk_qtys(50000, "0.00001", 100000, 0.00001),
+                         ["0.00001"])
 
 if __name__ == "__main__":
     unittest.main()

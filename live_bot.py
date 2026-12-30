@@ -9,12 +9,13 @@ Dry-run by default; pass --live to actually place paper orders.
 State (open positions, order counter, loss streak) persists in state.json.
 Designed to run every 15 minutes (15m candles).
 """
-import argparse, json, os, sys, time, urllib.request
+import argparse, json, os, sys, time, urllib.error, urllib.request
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from strategy import (PAIRS, MAX_POSITIONS, GROSS_CAP_FRAC, signal,
-                      exit_reason, move_pct, notional_for, qty_for)
+                      exit_reason, move_pct, notional_for, qty_for,
+                      chunk_qtys)
 
 BASE = "https://predicted.gg"
 STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
@@ -35,8 +36,12 @@ def api(method, path, body=None):
         from dynamic_credentials import add_surrogate_to_request
         add_surrogate_to_request(req, CONNECTOR,
                                  allowed_hosts=["predicted.gg", "api.predicted.gg"])
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        raise RuntimeError(f"HTTP {e.code} {method} {path}: {body[:800]}")
 
 def kraken_closes(pair, interval=15):
     url = f"https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}"
@@ -66,8 +71,29 @@ def place(state, symbol, side, qty, live):
     if live:
         resp = api("POST", "/v1/orders", body)
         print(" ->", json.dumps(resp)[:600])
+        save_state(state)  # persist counter even if a later chunk fails
         return resp
     return None
+
+def place_sliced(state, symbol, side, total_qty, price, equity, live):
+    """Place total_qty in <=24%-of-equity chunks (25% size_cap).
+    Stops early on volume_cap (per-symbol per-minute volume limit);
+    returns qty actually placed (string)."""
+    chunks = chunk_qtys(price, total_qty, equity, INC[symbol])
+    if not chunks:
+        raise RuntimeError(f"cannot chunk {symbol} qty={total_qty}")
+    placed = 0.0
+    for q in chunks:
+        try:
+            place(state, symbol, side, q, live)
+        except RuntimeError as e:
+            if "volume_cap" in str(e) or "size_cap" in str(e):
+                print(symbol, "cap hit, placed", placed, "of", total_qty,
+                      str(e)[:300])
+                break
+            raise
+        placed += float(q)
+    return f"{placed:.8f}".rstrip("0").rstrip(".") or "0"
 
 def run_once(live):
     state = load_state()
@@ -103,10 +129,18 @@ def run_once(live):
                 why = "signal_flip"
         if why:
             close_side = "sell" if side == "buy" else "buy"
-            place(state, symbol, close_side, pos["qty"], live)
-            print(symbol, "exit", why, f"move={mv:.4f}")
-            state["loss_streak"] = state["loss_streak"] + 1 if mv < 0 else 0
-            del state["positions"][symbol]
+            closed = place_sliced(state, symbol, close_side, pos["qty"],
+                                  price, equity, live)
+            print(symbol, "exit", why, f"move={mv:.4f}",
+                  "closed", closed, "of", pos["qty"])
+            remaining = float(pos["qty"]) - float(closed)
+            if remaining > 0 and live:
+                pos["qty"] = f"{remaining:.8f}".rstrip("0").rstrip(".")
+                pos["notional"] = remaining * price
+            else:
+                state["loss_streak"] = (state["loss_streak"] + 1
+                                        if mv < 0 else 0)
+                del state["positions"][symbol]
     # entries, strongest signal first, gross cap enforced
     ranked = []
     for symbol, _, _ in PAIRS:
@@ -131,13 +165,18 @@ def run_once(live):
         qty = qty_for(price, notional, INC[s.symbol])
         if qty == "0":
             continue
-        place(state, s.symbol, s.side, qty, live)
+        placed = place_sliced(state, s.symbol, s.side, qty, price,
+                              equity, live)
+        if float(placed) <= 0:
+            continue
+        actual_notional = float(placed) * price
         state["positions"][s.symbol] = {
-            "side": s.side, "qty": qty, "entry_price": price,
-            "notional": notional, "peak_move": 0.0,
+            "side": s.side, "qty": placed, "entry_price": price,
+            "notional": actual_notional, "peak_move": 0.0,
             "opened_at": now.timestamp(), "reason": s.reason}
-        gross += notional
-    save_state(state)
+        gross += actual_notional
+    if live:
+        save_state(state)
     print("open positions:", {k: v.get("side") for k, v in
                                state["positions"].items()},
           "gross_notional", round(gross))

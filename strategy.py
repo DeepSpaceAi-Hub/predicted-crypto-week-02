@@ -17,6 +17,8 @@ PAIRS = [
     ("DOGE-PERP.HYPERLIQUID", "XDGUSD", 1.0),
 ]
 NOTIONAL_FRAC = 1.0        # ~100% of equity notional per position
+ORDER_CAP_FRAC = 0.24      # predicted.gg refuses orders >25% of equity;
+                           # slice entries/exits into <=24% chunks
 MAX_POSITIONS = 3
 GROSS_CAP_FRAC = 3.0       # total notional <= 3x equity (BP is 5x)
 STOP_PCT = 0.012           # 1.2% adverse -> exit (~1.2% equity per position)
@@ -107,6 +109,25 @@ def notional_for(equity, loss_streak=0):
     elif loss_streak == 2:
         frac *= 0.6
     return max(equity, 0.0) * frac
+
+def chunk_qtys(price, total_qty, equity, increment=0.00001):
+    """Split total_qty into order chunks each <= ORDER_CAP_FRAC of equity
+    notional (predicted.gg 422 size_cap above 25%). Returns qty strings
+    summing to total_qty (last chunk may be below increment granularity)."""
+    total = float(total_qty)
+    if price <= 0 or total <= 0 or equity <= 0:
+        return []
+    max_qty = math.floor((equity * ORDER_CAP_FRAC / price) / increment
+                         + 1e-9) * increment
+    if max_qty <= 0:
+        return []
+    chunks, remaining = [], total
+    while remaining > max_qty + 1e-12:
+        chunks.append(f"{max_qty:.8f}".rstrip("0").rstrip("."))
+        remaining -= max_qty
+    if remaining > 0:
+        chunks.append(f"{remaining:.8f}".rstrip("0").rstrip("."))
+    return chunks
 
 def qty_for(price, notional, increment=0.00001):
     if price <= 0 or notional <= 0:
